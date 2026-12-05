@@ -1,4 +1,8 @@
-const CHUNK = 8 * 1024 * 1024;
+const CHUNK = (() => {
+  const raw = Number(globalThis.__DRIVEFETCH_CHUNK_BYTES__ || 0);
+  if (raw >= 256 * 1024 && raw <= 64 * 1024 * 1024) return Math.floor(raw / (256 * 1024)) * (256 * 1024);
+  return 8 * 1024 * 1024;
+})();
 const API_BASE = globalThis.__DRIVEFETCH_API_BASE__ || "https://www.googleapis.com";
 const TOKEN_URL = globalThis.__DRIVEFETCH_TOKEN_URL__ || "https://oauth2.googleapis.com/token";
 const ALIGN = 256 * 1024;
