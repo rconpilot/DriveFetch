@@ -1,0 +1,464 @@
+const CHUNK = 8 * 1024 * 1024;
+const API_BASE = globalThis.__DRIVEFETCH_API_BASE__ || "https://www.googleapis.com";
+const TOKEN_URL = globalThis.__DRIVEFETCH_TOKEN_URL__ || "https://oauth2.googleapis.com/token";
+const ALIGN = 256 * 1024;
+
+const MD5_S = [
+  7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+  5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+  4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+  6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+];
+const MD5_K = [];
+for (let i = 0; i < 64; i++) {
+  MD5_K.push(Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296));
+}
+
+function md5Block(h, block, off) {
+  const m = new Array(16);
+  for (let i = 0; i < 16; i++) {
+    const j = off + i * 4;
+    m[i] = (block[j] | (block[j + 1] << 8) | (block[j + 2] << 16) | (block[j + 3] << 24)) >>> 0;
+  }
+  let a = h[0], b = h[1], c = h[2], d = h[3];
+  for (let i = 0; i < 64; i++) {
+    let f, g;
+    if (i < 16) { f = (b & c) | (~b & d); g = i; }
+    else if (i < 32) { f = (d & b) | (~d & c); g = (5 * i + 1) % 16; }
+    else if (i < 48) { f = b ^ c ^ d; g = (3 * i + 5) % 16; }
+    else { f = c ^ (b | ~d); g = (7 * i) % 16; }
+    const sum = (a + (f >>> 0) + MD5_K[i] + m[g]) >>> 0;
+    const rot = ((sum << MD5_S[i]) | (sum >>> (32 - MD5_S[i]))) >>> 0;
+    const tmp = d;
+    d = c;
+    c = b;
+    b = (b + rot) >>> 0;
+    a = tmp;
+  }
+  h[0] = (h[0] + a) >>> 0;
+  h[1] = (h[1] + b) >>> 0;
+  h[2] = (h[2] + c) >>> 0;
+  h[3] = (h[3] + d) >>> 0;
+}
+
+export class MD5 {
+  constructor(state) {
+    this.h = state ? state.h.slice() : [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476];
+    this.buf = state ? state.buf.slice() : [];
+    this.len = state ? state.len : 0;
+  }
+  update(bytes) {
+    this.len += bytes.length;
+    let i = 0;
+    if (this.buf.length) {
+      while (this.buf.length < 64 && i < bytes.length) this.buf.push(bytes[i++]);
+      if (this.buf.length === 64) {
+        md5Block(this.h, this.buf, 0);
+        this.buf = [];
+      }
+    }
+    while (i + 64 <= bytes.length) {
+      md5Block(this.h, bytes, i);
+      i += 64;
+    }
+    while (i < bytes.length) this.buf.push(bytes[i++]);
+    return this;
+  }
+  digest() {
+    const clone = new MD5(this.serialize());
+    const pad = [0x80];
+    while ((this.len + pad.length) % 64 !== 56) pad.push(0);
+    const bitLen = this.len * 8;
+    const lo = bitLen >>> 0;
+    const hi = Math.floor(bitLen / 4294967296) >>> 0;
+    for (let i = 0; i < 4; i++) pad.push((lo >>> (8 * i)) & 0xff);
+    for (let i = 0; i < 4; i++) pad.push((hi >>> (8 * i)) & 0xff);
+    clone.update(new Uint8Array(pad));
+    let out = "";
+    for (const w of clone.h) {
+      for (let i = 0; i < 4; i++) {
+        out += ((w >>> (8 * i)) & 0xff).toString(16).padStart(2, "0");
+      }
+    }
+    return out;
+  }
+  serialize() {
+    return { h: this.h.slice(), buf: this.buf.slice(), len: this.len };
+  }
+}
+
+export function parseRangeHeader(value) {
+  if (!value) return 0;
+  const m = /bytes=0-(\d+)/.exec(value);
+  return m ? Number(m[1]) + 1 : 0;
+}
+
+export function filenameFrom(url, headers) {
+  const disp = headers.get("content-disposition") || "";
+  const star = /filename\*=UTF-8''([^;]+)/i.exec(disp);
+  if (star) {
+    try { return decodeURIComponent(star[1].replace(/"/g, "")).trim(); } catch { }
+  }
+  const plain = /filename="?([^";]+)"?/i.exec(disp);
+  if (plain) return plain[1].trim();
+  try {
+    const path = new URL(url).pathname;
+    const last = path.split("/").filter(Boolean).pop();
+    if (last) return decodeURIComponent(last);
+  } catch { }
+  return "download";
+}
+
+export async function headSource(url) {
+  let res = null;
+  let method = "HEAD";
+  try {
+    res = await fetch(url, { method: "HEAD", redirect: "follow" });
+    if (res.status === 405 || res.status === 501) throw new Error("head not allowed");
+    if (!res.ok) throw new Error("source responded " + res.status);
+  } catch (e) {
+    if (String(e.message).startsWith("source responded")) throw e;
+    method = "GET";
+    res = await fetch(url, { method: "GET", headers: { Range: "bytes=0-0" }, redirect: "follow" });
+    if (!res.ok && res.status !== 206) throw new Error("source responded " + res.status);
+  }
+  const finalUrl = res.url || url;
+  let size = null;
+  let supportsRange = false;
+  if (method === "GET" && res.status === 206) {
+    supportsRange = true;
+    const cr = res.headers.get("content-range") || "";
+    const total = /\/(\d+)$/.exec(cr);
+    if (total) size = Number(total[1]);
+    if (res.body) { try { await res.body.cancel(); } catch { } }
+  } else {
+    const len = res.headers.get("content-length");
+    if (len !== null && len !== "") size = Number(len);
+    supportsRange = (res.headers.get("accept-ranges") || "").toLowerCase().includes("bytes");
+  }
+  return {
+    finalUrl,
+    size: Number.isFinite(size) ? size : null,
+    type: res.headers.get("content-type") || "application/octet-stream",
+    filename: filenameFrom(finalUrl, res.headers),
+    supportsRange,
+  };
+}
+
+export async function fetchRange(url, start, end) {
+  const res = await fetch(url, { headers: { Range: `bytes=${start}-${end}` }, redirect: "follow" });
+  if (res.status === 200) {
+    const buf = new Uint8Array(await res.arrayBuffer());
+    return { buf: buf.slice(start, end + 1), ranged: false, total: buf.length };
+  }
+  if (res.status !== 206) throw new Error("range fetch responded " + res.status);
+  const buf = new Uint8Array(await res.arrayBuffer());
+  const cr = res.headers.get("content-range") || "";
+  const totalM = /\/(\d+)$/.exec(cr);
+  return { buf, ranged: true, total: totalM ? Number(totalM[1]) : null };
+}
+
+export async function streamSlice(url, skip, length) {
+  const res = await fetch(url, { redirect: "follow" });
+  if (!res.ok) throw new Error("source responded " + res.status);
+  const reader = res.body.getReader();
+  const out = new Uint8Array(length);
+  let filled = 0;
+  let skipped = 0;
+  let eof = false;
+  while (filled < length) {
+    const { done, value } = await reader.read();
+    if (done) { eof = true; break; }
+    let v = value;
+    if (skipped < skip) {
+      const take = Math.min(skip - skipped, v.length);
+      skipped += take;
+      v = v.slice(take);
+    }
+    if (v.length) {
+      const take = Math.min(length - filled, v.length);
+      out.set(v.slice(0, take), filled);
+      filled += take;
+      if (take < v.length) break;
+    }
+  }
+  try { await reader.cancel(); } catch { }
+  return { buf: out.slice(0, filled), eof };
+}
+
+export async function getAccessToken(env, user) {
+  const body = new URLSearchParams({
+    client_id: env.GOOGLE_CLIENT_ID,
+    client_secret: env.GOOGLE_CLIENT_SECRET,
+    refresh_token: user.refresh_token,
+    grant_type: "refresh_token",
+  });
+  const res = await fetch(TOKEN_URL, { method: "POST", body });
+  if (!res.ok) throw new Error("token refresh failed " + res.status);
+  const data = await res.json();
+  return data.access_token;
+}
+
+export async function aboutGet(token) {
+  const res = await fetch(API_BASE + "/drive/v3/about?fields=storageQuota,maxUploadSize,user", {
+    headers: { Authorization: "Bearer " + token },
+  });
+  if (!res.ok) throw new Error("about failed " + res.status);
+  return res.json();
+}
+
+export async function createSession(token, name, type, size) {
+  const headers = {
+    Authorization: "Bearer " + token,
+    "Content-Type": "application/json; charset=UTF-8",
+    "X-Upload-Content-Type": type || "application/octet-stream",
+  };
+  if (size !== null && size !== undefined) headers["X-Upload-Content-Length"] = String(size);
+  const res = await fetch(API_BASE + "/upload/drive/v3/files?uploadType=resumable", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ name, mimeType: type || "application/octet-stream" }),
+  });
+  if (!res.ok) throw new Error("session create failed " + res.status);
+  const loc = res.headers.get("location");
+  if (!loc) throw new Error("session create returned no location");
+  return loc;
+}
+
+export async function querySession(sessionUri, size) {
+  const total = size === null || size === undefined ? "*" : String(size);
+  const res = await fetch(sessionUri, {
+    method: "PUT",
+    headers: { "Content-Range": `bytes */${total}`, "Content-Length": "0" },
+  });
+  if (res.status === 200 || res.status === 201) {
+    return { complete: true, file: await res.json(), committed: size };
+  }
+  if (res.status === 404) return { expired: true, committed: 0 };
+  if (res.status === 308) {
+    return { complete: false, committed: parseRangeHeader(res.headers.get("range")) };
+  }
+  throw new Error("session query failed " + res.status);
+}
+
+export async function putChunk(sessionUri, buf, start, total) {
+  const end = start + buf.length - 1;
+  const totalPart = total === null || total === undefined ? "*" : String(total);
+  const res = await fetch(sessionUri, {
+    method: "PUT",
+    headers: {
+      "Content-Range": `bytes ${start}-${end}/${totalPart}`,
+      "Content-Length": String(buf.length),
+      "Content-Type": "application/octet-stream",
+    },
+    body: buf,
+  });
+  if (res.status === 200 || res.status === 201) {
+    return { complete: true, file: await res.json(), committed: end + 1 };
+  }
+  if (res.status === 308) {
+    return { complete: false, committed: parseRangeHeader(res.headers.get("range")) };
+  }
+  if (res.status === 404) return { expired: true, committed: 0 };
+  throw new Error("chunk put failed " + res.status);
+}
+
+export async function getFileMeta(token, id) {
+  const res = await fetch(API_BASE + `/drive/v3/files/${id}?fields=id,name,size,md5Checksum,webViewLink`, {
+    headers: { Authorization: "Bearer " + token },
+  });
+  if (!res.ok) throw new Error("file meta failed " + res.status);
+  return res.json();
+}
+
+export function freshJob(fields) {
+  return Object.assign({
+    offset: 0,
+    hashedTo: 0,
+    md5State: new MD5().serialize(),
+    status: "active",
+    attempts: 0,
+    lastError: "",
+    driveId: "",
+    webLink: "",
+    verified: 0,
+  }, fields);
+}
+
+export async function createJob(env, store, user, url) {
+  const info = await headSource(url);
+  const token = await getAccessToken(env, user);
+  const about = await aboutGet(token);
+  const quota = about.storageQuota || {};
+  const limit = quota.limit ? Number(quota.limit) : null;
+  const usage = quota.usage ? Number(quota.usage) : 0;
+  const free = limit === null ? null : limit - usage;
+  if (info.size !== null && free !== null && info.size > free) {
+    const err = new Error("not enough free space in Drive");
+    err.code = "NO_SPACE";
+    err.details = { size: info.size, free };
+    throw err;
+  }
+  if (info.size !== null && about.maxUploadSize && info.size > Number(about.maxUploadSize)) {
+    const err = new Error("file exceeds Drive max upload size");
+    err.code = "TOO_BIG";
+    err.details = { size: info.size, max: Number(about.maxUploadSize) };
+    throw err;
+  }
+  const sessionUri = await createSession(token, info.filename, info.type, info.size);
+  const job = freshJob({
+    id: crypto.randomUUID(),
+    userId: user.id,
+    url: info.finalUrl,
+    filename: info.filename,
+    size: info.size,
+    type: info.type,
+    supportsRange: info.supportsRange ? 1 : 0,
+    sessionUri,
+    createdAt: Date.now(),
+  });
+  await store.putJob(job);
+  return job;
+}
+
+async function finalize(store, job, fileMeta) {
+  job.driveId = fileMeta.id || job.driveId;
+  job.webLink = fileMeta.webViewLink || "";
+  const driveSize = fileMeta.size !== undefined ? Number(fileMeta.size) : null;
+  const ourMd5 = new MD5(job.md5State).digest();
+  job.verified = 0;
+  if (driveSize !== null && job.size !== null && driveSize !== job.size) {
+    job.status = "error";
+    job.lastError = "size mismatch after upload";
+  } else if (fileMeta.md5Checksum && fileMeta.md5Checksum.toLowerCase() === ourMd5) {
+    job.status = "done";
+    job.verified = 1;
+  } else if (fileMeta.md5Checksum) {
+    job.status = "error";
+    job.lastError = "md5 mismatch after upload";
+  } else {
+    job.status = "done";
+  }
+  await store.putJob(job);
+  return job;
+}
+
+export async function pumpOnce(env, store, user, job) {
+  if (job.status === "done" || job.status === "error") return job;
+  const token = await getAccessToken(env, user);
+  try {
+    let q = await querySession(job.sessionUri, job.size);
+    if (q.expired) {
+      job.sessionUri = await createSession(token, job.filename, job.type, job.size);
+      job.offset = 0;
+      job.hashedTo = 0;
+      job.md5State = new MD5().serialize();
+      await store.putJob(job);
+      q = { complete: false, committed: 0 };
+    }
+    if (q.complete) {
+      const meta = q.file && q.file.id ? await getFileMeta(token, q.file.id) : q.file;
+      return finalize(store, job, meta || {});
+    }
+    const committed = q.committed;
+    if (committed !== job.offset) job.offset = committed;
+    if (committed < job.hashedTo) {
+      job.hashedTo = committed;
+      job.md5State = new MD5().serialize();
+      const rebuilt = await hashPrefix(job, committed);
+      job.md5State = rebuilt;
+      job.hashedTo = committed;
+    }
+    if (committed > job.hashedTo) {
+      const st = new MD5(job.md5State);
+      let cursor = job.hashedTo;
+      while (cursor < committed) {
+        const end = Math.min(cursor + CHUNK, committed) - 1;
+        const part = job.supportsRange
+          ? (await fetchRange(job.url, cursor, end)).buf
+          : (await streamSlice(job.url, cursor, end - cursor + 1)).buf;
+        if (!part.length) break;
+        st.update(part);
+        cursor += part.length;
+      }
+      job.md5State = st.serialize();
+      job.hashedTo = cursor;
+    }
+    if (job.size !== null && committed >= job.size) {
+      const again = await querySession(job.sessionUri, job.size);
+      if (again.complete) {
+        const meta = again.file && again.file.id ? await getFileMeta(token, again.file.id) : again.file;
+        return finalize(store, job, meta || {});
+      }
+      throw new Error("session not complete at full size");
+    }
+    const start = committed;
+    let want = CHUNK;
+    if (job.size !== null) want = Math.min(CHUNK, job.size - start);
+    let buf;
+    let eof = false;
+    let knownTotal = job.size;
+    if (job.supportsRange) {
+      const r = await fetchRange(job.url, start, start + want - 1);
+      buf = r.buf;
+      if (r.total !== null) knownTotal = r.total;
+      if (job.size === null && r.total === null && buf.length < want) eof = true;
+      if (job.size === null && r.total !== null && start + buf.length >= r.total) eof = true;
+    } else {
+      const s = await streamSlice(job.url, start, want);
+      buf = s.buf;
+      eof = s.eof;
+      if (job.size !== null && start + buf.length >= job.size) eof = true;
+    }
+    if (!buf.length) throw new Error("source returned empty chunk");
+    const isFinal = job.size !== null ? start + buf.length >= job.size : eof;
+    const putTotal = isFinal ? (job.size !== null ? job.size : start + buf.length) : null;
+    const res = await putChunk(job.sessionUri, buf, start, putTotal);
+    if (res.expired) {
+      job.sessionUri = await createSession(token, job.filename, job.type, job.size);
+      job.offset = 0;
+      job.hashedTo = 0;
+      job.md5State = new MD5().serialize();
+      await store.putJob(job);
+      return job;
+    }
+    const newCommitted = res.complete ? start + buf.length : res.committed;
+    if (newCommitted > job.hashedTo) {
+      const st = new MD5(job.md5State);
+      st.update(buf.slice(job.hashedTo - start, newCommitted - start));
+      job.md5State = st.serialize();
+      job.hashedTo = newCommitted;
+    }
+    job.offset = newCommitted;
+    if (isFinal && job.size === null) job.size = start + buf.length;
+    job.attempts = 0;
+    job.lastError = "";
+    await store.putJob(job);
+    if (res.complete) {
+      const meta = res.file && res.file.id ? await getFileMeta(token, res.file.id) : res.file;
+      return finalize(store, job, meta || {});
+    }
+    return job;
+  } catch (e) {
+    job.attempts = (job.attempts || 0) + 1;
+    job.lastError = String(e && e.message ? e.message : e);
+    if (job.attempts >= 12) job.status = "error";
+    await store.putJob(job);
+    return job;
+  }
+}
+
+async function hashPrefix(job, upto) {
+  const st = new MD5();
+  let cursor = 0;
+  while (cursor < upto) {
+    const end = Math.min(cursor + CHUNK, upto) - 1;
+    const part = job.supportsRange
+      ? (await fetchRange(job.url, cursor, end)).buf
+      : (await streamSlice(job.url, cursor, end - cursor + 1)).buf;
+    if (!part.length) break;
+    st.update(part);
+    cursor += part.length;
+  }
+  return st.serialize();
+}
