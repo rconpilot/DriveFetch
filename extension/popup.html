@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DriveFetch</title>
+<link rel="stylesheet" href="popup.css">
+</head>
+<body>
+<div class="shell">
+  <header class="masthead">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M7 18h9.5a4 4 0 0 0 .9-7.9A5.5 5.5 0 0 0 6.7 8.6 4.5 4.5 0 0 0 7 18z"></path>
+          <path d="M12 12v7"></path>
+          <path d="M9.5 16.5L12 19l2.5-2.5"></path>
+        </svg>
+      </div>
+      <div>
+        <h1>DriveFetch</h1>
+        <span class="brand-sub">ذخیره مستقیم در گوگل درایو، بدون دانلود</span>
+      </div>
+    </div>
+    <button id="openOptionsBtn" class="pill" type="button">تنظیمات</button>
+  </header>
+
+  <div id="quotaBar" class="quota" hidden>
+    <span id="quotaText">—</span>
+    <div class="quota-track"><div id="quotaFill" class="quota-fill"></div></div>
+  </div>
+
+  <div id="notConnected" class="notice" hidden>
+    هنوز وصل نشده‌اید. از تنظیمات، آدرس بک‌اند و کلید شخصی را وارد کنید.
+    <button id="goOptionsBtn" class="link-btn" type="button">رفتن به تنظیمات</button>
+  </div>
+
+  <section class="save-box">
+    <label for="urlInput">نشانی فایل</label>
+    <div class="row">
+      <input id="urlInput" type="url" dir="ltr" placeholder="https://example.com/file.zip">
+      <button id="saveBtn" class="save-btn" type="button">ذخیره در درایو</button>
+    </div>
+    <button id="useTabBtn" class="link-btn" type="button">استفاده از نشانی همین صفحه</button>
+    <div id="statusLine" class="status" hidden></div>
+  </section>
+
+  <section class="jobs">
+    <div class="jobs-head">
+      <h2>انتقال‌ها</h2>
+      <button id="refreshBtn" class="link-btn" type="button">تازه‌سازی</button>
+    </div>
+    <ul id="jobsList" class="jobs-list"></ul>
+    <p id="emptyJobs" class="empty">هنوز انتقالی ندارید. روی هر لینک دانلودی کلیک راست کنید و «ذخیره در گوگل درایو» را بزنید.</p>
+  </section>
+</div>
+<script type="module" src="popup.js"></script>
+</body>
+</html>

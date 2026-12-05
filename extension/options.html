@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>تنظیمات DriveFetch</title>
+<link rel="stylesheet" href="options.css">
+</head>
+<body>
+<main class="card">
+  <h1>تنظیمات DriveFetch</h1>
+  <p class="lead">DriveFetch فایل را با اینترنت سرور می‌گیرد و مستقیم در گوگل درایو شما می‌گذارد؛ اینترنت و فضای کامپیوتر شما درگیر نمی‌شود.</p>
+
+  <ol class="steps">
+    <li>آدرس بک‌اند خود را وارد کنید (مثلاً https://drivefetch.example.workers.dev).</li>
+    <li>روی «اتصال گوگل درایو» بزنید و با حساب گوگل خود وارد شوید.</li>
+    <li>کلید شخصی‌ای که صفحه به شما می‌دهد را کپی کنید و این‌جا بچسبانید.</li>
+  </ol>
+
+  <label for="backendUrl">آدرس بک‌اند</label>
+  <input id="backendUrl" type="url" dir="ltr" placeholder="https://drivefetch.example.workers.dev">
+
+  <button id="connectBtn" class="primary" type="button">اتصال گوگل درایو</button>
+
+  <label for="apiKey">کلید شخصی</label>
+  <input id="apiKey" type="text" dir="ltr" placeholder="کلیدی که بعد از اتصال درایو می‌گیرید" autocomplete="off">
+
+  <button id="saveBtn" class="primary" type="button">ذخیره تنظیمات</button>
+  <div id="status" class="status" hidden></div>
+
+  <p class="note">مجوزی که هنگام اتصال می‌دهید فقط <b>drive.file</b> است: DriveFetch فقط به فایل‌هایی دسترسی دارد که خودش در درایو شما ساخته است.</p>
+</main>
+<script type="module" src="options.js"></script>
+</body>
+</html>
