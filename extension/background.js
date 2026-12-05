@@ -24,9 +24,14 @@ async function flashBadge(text, color) {
   } catch { }
 }
 
+async function recordAction(text, ok) {
+  try { await chrome.storage.local.set({ dfAction: { text, ok, at: Date.now() } }); } catch { }
+}
+
 async function saveToDrive(targetUrl) {
   const { backendUrl, apiKey } = await getSettings();
   if (!backendUrl || !apiKey) {
+    await recordAction("تنظیمات کامل نیست؛ اول از صفحه تنظیمات به بک‌اند وصل شوید.", false);
     await chrome.tabs.create({ url: chrome.runtime.getURL("options.html") });
     return;
   }
@@ -40,12 +45,21 @@ async function saveToDrive(targetUrl) {
       body: JSON.stringify({ url: targetUrl }),
     });
     if (res.status === 409) {
+      await recordAction("فضای درایو برای این فایل کافی نیست.", false);
       await flashBadge("فضا", "#b3402a");
       return;
     }
-    if (!res.ok) throw new Error("backend " + res.status);
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      await recordAction("شروع انتقال ناموفق بود" + (data.error ? " — خطای سرور: " + data.error : " (کد " + res.status + ")"), false);
+      await flashBadge("خطا", "#b3402a");
+      return;
+    }
+    const data = await res.json().catch(() => ({}));
+    await recordAction("انتقال شروع شد ✓ " + (data.job && data.job.filename ? data.job.filename : targetUrl), true);
     await flashBadge("✓", "#2e7d4f");
   } catch {
+    await recordAction("شروع انتقال ناموفق بود؛ اتصال به بک‌اند برقرار نشد.", false);
     await flashBadge("خطا", "#b3402a");
   }
 }

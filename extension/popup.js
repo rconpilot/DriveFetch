@@ -25,10 +25,11 @@ function formatBytes(bytes) {
   return `${toFaDigits((bytes / (1024 * 1024 * 1024)).toFixed(2))} گیگابایت`;
 }
 
-function showStatus(text, ok) {
+function showStatus(text, ok, persist = true) {
   statusLine.hidden = false;
   statusLine.textContent = text;
   statusLine.className = "status " + (ok ? "ok" : "err");
+  if (persist) chrome.storage.local.set({ dfStatus: { text, ok, at: Date.now() } });
 }
 
 async function api(path, options = {}) {
@@ -165,7 +166,11 @@ async function doSave() {
       }
       return;
     }
-    if (!res.ok) throw new Error("save " + res.status);
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      showStatus("شروع انتقال ناموفق بود" + (data.error ? " — خطای سرور: " + data.error : " (کد " + res.status + ")"), false);
+      return;
+    }
     showStatus("انتقال شروع شد؛ سرور فایل را می‌گیرد و در درایو می‌گذارد. اینترنت شما مصرف نمی‌شود.", true);
     urlInput.value = "";
     startPolling();
@@ -196,6 +201,9 @@ document.getElementById("goOptionsBtn").addEventListener("click", () => chrome.r
     notConnected.hidden = false;
     return;
   }
+  const saved = await chrome.storage.local.get(["dfStatus", "dfAction"]);
+  const notes = [saved.dfStatus, saved.dfAction].filter((n) => n && n.text).sort((a, b) => (b.at || 0) - (a.at || 0));
+  if (notes.length) showStatus(notes[0].text, notes[0].ok, false);
   loadQuota();
   startPolling();
 })();
