@@ -1,3 +1,4 @@
+const DEFAULT_BACKEND = "https://8080-df4dc9c6-ef41-49ed-8dcb-b9645d208f31.daytonaproxy01.eu";
 const backendInput = document.getElementById("backendUrl");
 const apiKeyInput = document.getElementById("apiKey");
 const statusEl = document.getElementById("status");
@@ -61,6 +62,6 @@ document.getElementById("saveBtn").addEventListener("click", async () => {
 
 (async () => {
   const data = await chrome.storage.local.get(["backendUrl", "apiKey"]);
-  if (data.backendUrl) backendInput.value = data.backendUrl;
+  backendInput.value = data.backendUrl || DEFAULT_BACKEND;
   if (data.apiKey) apiKeyInput.value = data.apiKey;
 })();
