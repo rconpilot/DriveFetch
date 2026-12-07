@@ -113,17 +113,33 @@ export function filenameFrom(url, headers) {
   return "download";
 }
 
+// Source fetches used to go out with no User-Agent at all (Node's undici
+// default), which many hosts / Cloudflare treat as a bot and answer 403.
+// Send real browser headers, and never let a failed HEAD kill the job:
+// plenty of hosts 403/405 HEAD while GET with Range works fine.
+export function sourceHeaders(url, extra = {}) {
+  let referer = undefined;
+  try { const u = new URL(url); referer = u.origin + "/"; } catch { }
+  return {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "Accept": "*/*",
+    "Accept-Language": "en-US,en;q=0.9",
+    ...(referer ? { "Referer": referer } : {}),
+    ...extra,
+  };
+}
+
 export async function headSource(url) {
   let res = null;
   let method = "HEAD";
   try {
-    res = await fetch(url, { method: "HEAD", redirect: "follow" });
-    if (res.status === 405 || res.status === 501) throw new Error("head not allowed");
-    if (!res.ok) throw new Error("source responded " + res.status);
+    res = await fetch(url, { method: "HEAD", headers: sourceHeaders(url), redirect: "follow" });
+    if (!res.ok) throw new Error("head responded " + res.status);
   } catch (e) {
-    if (String(e.message).startsWith("source responded")) throw e;
+    // HEAD failed (403/405/501/network) — fall back to a 1-byte GET range
+    // probe instead of aborting the job; only fail if that fails too.
     method = "GET";
-    res = await fetch(url, { method: "GET", headers: { Range: "bytes=0-0" }, redirect: "follow" });
+    res = await fetch(url, { method: "GET", headers: sourceHeaders(url, { Range: "bytes=0-0" }), redirect: "follow" });
     if (!res.ok && res.status !== 206) throw new Error("source responded " + res.status);
   }
   const finalUrl = res.url || url;
@@ -150,7 +166,7 @@ export async function headSource(url) {
 }
 
 export async function fetchRange(url, start, end) {
-  const res = await fetch(url, { headers: { Range: `bytes=${start}-${end}` }, redirect: "follow" });
+  const res = await fetch(url, { headers: sourceHeaders(url, { Range: `bytes=${start}-${end}` }), redirect: "follow" });
   if (res.status === 200) {
     const buf = new Uint8Array(await res.arrayBuffer());
     return { buf: buf.slice(start, end + 1), ranged: false, total: buf.length };
@@ -163,7 +179,7 @@ export async function fetchRange(url, start, end) {
 }
 
 export async function streamSlice(url, skip, length) {
-  const res = await fetch(url, { redirect: "follow" });
+  const res = await fetch(url, { headers: sourceHeaders(url), redirect: "follow" });
   if (!res.ok) throw new Error("source responded " + res.status);
   const reader = res.body.getReader();
   const out = new Uint8Array(length);
