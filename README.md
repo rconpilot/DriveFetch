@@ -6,10 +6,12 @@ DriveFetch saves downloadable files from any website **directly into your own Go
 
 1. You click **“Save to Google Drive (no download)”** on any download link (right-click menu), or paste a URL into the extension popup.
 2. The extension sends only the URL — a few bytes — to your backend.
-3. The backend (a Cloudflare Worker, free tier, always on) checks the file size and your free Drive space **before** downloading anything.
-4. It downloads the file in 8 MB chunks and forwards each chunk into a Google Drive **resumable upload session**.
+3. The backend — a Node server, preconfigured in the public beta since v1.1.0 — checks the file size and your free Drive space **before** downloading anything.
+4. It downloads the file in chunks (32 MB on the public backend) and forwards each chunk into a Google Drive **resumable upload session**.
 5. After every chunk, and after any failure, the backend asks Google itself how many bytes it has committed and resumes exactly from there — never from its own guess.
 6. While streaming, the backend computes an MD5 of the bytes; at the end it compares it with the `md5Checksum` Google reports for the finished file. A transfer is only marked done when size and checksum match.
+
+If a source blocks the main server — a 403, a 429, or a TLS reset from a datacenter IP — the engine probes its other providers in parallel (a Cloudflare Worker relay, see `relay/`) and picks the fastest one that works, switching providers mid-job if the chosen one starts failing. Already-committed bytes are never re-uploaded.
 
 Because chunks are acknowledged one by one and job state (session URI, committed offset, resumable MD5 state) is stored in a database, a crashed worker, a dropped connection, or a closed browser never corrupts or loses a transfer. A free Cron Trigger keeps pumping active jobs every minute even when your browser is closed.
 
@@ -20,6 +22,7 @@ Each user connects **their own** Google Drive with OAuth. The extension only req
 - `extension/` — the Chrome extension (Manifest V3, Persian RTL UI).
 - `worker/` — the Cloudflare Worker backend (`worker.js`, `wrangler.toml`, `schema.sql` for D1).
 - `engine/` — the transfer engine shared by the worker and the tests: resumable-upload state machine, serializable MD5, quota pre-checks.
+- `relay/` — relay implementations (Cloudflare Worker, Google Apps Script) the engine can use as alternate fetch providers when a source blocks the main server.
 - `test/` — a Node test-suite that runs the real engine against a mock source server and a mock Drive, including a chaos case where a chunk response is destroyed mid-transfer. Run it with `node test/test.mjs`.
 
 ## Setup
@@ -32,6 +35,8 @@ Each user connects **their own** Google Drive with OAuth. The extension only req
 4. Note the client ID and client secret.
 
 ### 2. Backend on Cloudflare (free)
+
+Since v1.1.0 the extension ships with a public backend already configured, so most users can skip this section. To run your own backend instead:
 
 ```bash
 cd worker
@@ -62,7 +67,7 @@ Done. Right-click any download link — or paste a URL into the popup — and th
 
 - Files behind a login, a paywall, or one-time signed URLs may fail: the backend does not have your browser cookies.
 - Some sites block datacenter IPs or hotlinking; those downloads fail with the server’s error shown in the popup.
-- On the Workers free plan each invocation moves one 8 MB chunk; very large files simply take more pump cycles (the cron keeps them going automatically).
+- With the public backend, files move in 32 MB chunks; on a self-hosted Workers backend each invocation moves one 8 MB chunk, so very large files simply take more pump cycles (the cron keeps them going automatically).
 - Your real ceiling is your Drive storage: the backend refuses to start a transfer that does not fit, and tells you by how much.
 
 ## License
