@@ -171,7 +171,7 @@ export async function fetchRange(url, start, end) {
     const buf = new Uint8Array(await res.arrayBuffer());
     return { buf: buf.slice(start, end + 1), ranged: false, total: buf.length };
   }
-  if (res.status !== 206) throw new Error("range fetch responded " + res.status);
+  if (res.status !== 206) throw sourceError("range fetch responded " + res.status, res.status);
   const buf = new Uint8Array(await res.arrayBuffer());
   const cr = res.headers.get("content-range") || "";
   const totalM = /\/(\d+)$/.exec(cr);
@@ -180,7 +180,7 @@ export async function fetchRange(url, start, end) {
 
 export async function streamSlice(url, skip, length) {
   const res = await fetch(url, { headers: sourceHeaders(url), redirect: "follow" });
-  if (!res.ok) throw new Error("source responded " + res.status);
+  if (!res.ok) throw sourceError("source responded " + res.status, res.status);
   const reader = res.body.getReader();
   const out = new Uint8Array(length);
   let filled = 0;
@@ -204,6 +204,262 @@ export async function streamSlice(url, skip, length) {
   }
   try { await reader.cancel(); } catch { }
   return { buf: out.slice(0, filled), eof };
+}
+
+// ---------- Multi-provider source fetching (direct + relays) ----------
+// Protocol: relay/RELAY_SPEC.md. Relay config comes from
+// globalThis.__DRIVEFETCH_RELAYS__ (array, or JSON string) — the Node server
+// sets it from the DRIVEFETCH_RELAYS_JSON env var. Read dynamically on every
+// call so hosts/tests can (re)configure without re-importing the engine.
+
+export function getRelays() {
+  let raw = globalThis.__DRIVEFETCH_RELAYS__;
+  if (!raw) return [];
+  if (typeof raw === "string") {
+    try { raw = JSON.parse(raw); } catch { return []; }
+  }
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((r) => r && r.name && r.base);
+}
+
+export function allProviders() {
+  return [{ type: "direct" }, ...getRelays().map((relay) => ({ type: "relay", relay }))];
+}
+
+export function serializeProvider(p) {
+  if (!p || p.type === "direct") return { type: "direct" };
+  return { type: "relay", name: p.relay ? p.relay.name : p.name };
+}
+
+// Resolve a job's stored provider ({type:"direct"} | {type:"relay", name})
+// back to a live provider object. A relay whose config has vanished falls
+// back to direct; the pump's failover re-probe will pick a working provider.
+export function resolveProvider(saved) {
+  if (!saved || saved.type !== "relay") return { type: "direct" };
+  const relay = getRelays().find((r) => r.name === saved.name);
+  return relay ? { type: "relay", relay } : { type: "direct" };
+}
+
+function providerName(p) {
+  return !p || p.type === "direct" ? "direct" : (p.relay ? p.relay.name : p.name);
+}
+
+function sourceError(message, status) {
+  const e = new Error(message);
+  if (status !== undefined) e.sourceStatus = status;
+  return e;
+}
+
+// Failures that justify trying another provider mid-job: the source (or the
+// relay itself) refused us, or the network path broke. Other errors (bad
+// URL, Drive-side failures) are not provider problems.
+export function isSwitchableError(e) {
+  if (!e) return false;
+  if (e.sourceStatus === 403 || e.sourceStatus === 429 || e.sourceStatus === 0) return true;
+  const m = String((e && e.message) || e);
+  if (/relay/i.test(m)) return true;
+  return /\b(403|429)\b/.test(m) || /fetch failed|network|socket|ECONN|ETIMEDOUT|terminated/i.test(m);
+}
+
+function headerGetter(map) {
+  return {
+    get: (n) => {
+      const v = map[String(n).toLowerCase()];
+      return v === undefined ? null : v;
+    },
+  };
+}
+
+function base64ToBytes(b64) {
+  if (typeof Buffer !== "undefined") return new Uint8Array(Buffer.from(b64, "base64"));
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+// One request through a relay. Returns {status, headers, finalUrl, bytes}
+// where status/headers describe the SOURCE response (see RELAY_SPEC.md).
+async function relayRequest(url, relay, rangeStr) {
+  const params = new URLSearchParams();
+  params.set("u", url);
+  if (rangeStr) params.set("range", rangeStr);
+  let endpoint;
+  const fetchOpts = { redirect: "follow" };
+  if (relay.mode === "gas") {
+    params.set("format", "json");
+    if (relay.key) params.set("k", relay.key); // Apps Script cannot read headers
+    endpoint = relay.base + (relay.base.includes("?") ? "&" : "?") + params.toString();
+  } else {
+    const base = String(relay.base).replace(/\/+$/, "");
+    endpoint = (base.endsWith("/fetch") ? base : base + "/fetch") + "?" + params.toString();
+    fetchOpts.headers = { "X-Relay-Key": relay.key || "" };
+  }
+  let res;
+  try {
+    res = await fetch(endpoint, fetchOpts);
+  } catch (e) {
+    throw sourceError("relay " + relay.name + " network error: " + String((e && e.message) || e), 0);
+  }
+  if (relay.mode === "gas") {
+    if (!res.ok) throw sourceError("relay responded " + res.status, res.status);
+    const data = await res.json();
+    if (data && data.error && !data.bodyBase64) throw sourceError("relay error: " + data.error, Number(data.status) || 0);
+    const bytes = base64ToBytes(data.bodyBase64 || "");
+    const map = { "content-length": String(data.contentLength != null ? data.contentLength : bytes.length) };
+    if (data.contentRange) map["content-range"] = data.contentRange;
+    if (data.contentType) map["content-type"] = data.contentType;
+    if (data.acceptRanges) map["accept-ranges"] = data.acceptRanges;
+    if (data.contentDisposition) map["content-disposition"] = data.contentDisposition;
+    return { status: Number(data.status) || 0, headers: headerGetter(map), finalUrl: data.finalUrl || url, bytes };
+  }
+  const srcStatus = res.headers.get("x-source-status");
+  if (srcStatus === null) {
+    // Relay-level failure (auth, bad request, crash): no source verdict.
+    throw sourceError("relay responded " + res.status, res.status);
+  }
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  const map = { "content-length": String(bytes.length) };
+  const pick = (wire, name) => {
+    const v = res.headers.get(wire);
+    if (v !== null) map[name] = v;
+  };
+  pick("x-content-range", "content-range");
+  pick("x-content-length", "content-length");
+  pick("x-content-type", "content-type");
+  pick("x-source-accept-ranges", "accept-ranges");
+  pick("x-content-disposition", "content-disposition");
+  return { status: Number(srcStatus), headers: headerGetter(map), finalUrl: res.headers.get("x-final-url") || url, bytes };
+}
+
+export async function probeProvider(url, provider) {
+  const p = provider || { type: "direct" };
+  const t0 = Date.now();
+  const done = (extra) => Object.assign({ provider: serializeProvider(p) }, extra, { latencyMs: Date.now() - t0 });
+  try {
+    let status, headers, finalUrl;
+    if (p.type === "relay") {
+      const r = await relayRequest(url, p.relay || getRelays().find((x) => x.name === p.name), "0-0");
+      status = r.status;
+      headers = r.headers;
+      finalUrl = r.finalUrl;
+    } else {
+      const res = await fetch(url, { method: "GET", headers: sourceHeaders(url, { Range: "bytes=0-0" }), redirect: "follow" });
+      status = res.status;
+      headers = res.headers;
+      finalUrl = res.url || url;
+      if (res.body) { try { await res.body.cancel(); } catch { } }
+    }
+    if (status !== 200 && status !== 206) return done({ ok: false, status });
+    let size = null;
+    let supportsRange = false;
+    if (status === 206) {
+      supportsRange = true;
+      const cr = headers.get("content-range") || "";
+      const total = /\/(\d+)$/.exec(cr);
+      if (total) size = Number(total[1]);
+    } else {
+      const len = headers.get("content-length");
+      if (len !== null && len !== "") size = Number(len);
+      supportsRange = (headers.get("accept-ranges") || "").toLowerCase().includes("bytes");
+    }
+    let filename = filenameFrom(finalUrl, headers);
+    let type = headers.get("content-type") || "application/octet-stream";
+    if (p.type === "direct" && !headers.get("content-disposition")) {
+      // Enrich from HEAD when the host allows it: some hosts only put the
+      // real filename / length on HEAD or full responses. Failure is fine
+      // (anti-bot hosts 403 HEAD — the GET probe already succeeded).
+      try {
+        const h = await fetch(url, { method: "HEAD", headers: sourceHeaders(url), redirect: "follow" });
+        if (h.ok) {
+          filename = filenameFrom(h.url || finalUrl, h.headers);
+          type = h.headers.get("content-type") || type;
+          if (size === null) {
+            const l = h.headers.get("content-length");
+            if (l) size = Number(l);
+          }
+        }
+        if (h.body) { try { await h.body.cancel(); } catch { } }
+      } catch { }
+    }
+    return done({
+      ok: true,
+      status,
+      size: Number.isFinite(size) ? size : null,
+      supportsRange,
+      type,
+      filename,
+      finalUrl,
+    });
+  } catch (e) {
+    return done({ ok: false, status: e.sourceStatus || 0, error: String((e && e.message) || e) });
+  }
+}
+
+// Probe every provider in parallel; pick the fastest success. Returns the
+// headSource-shaped info plus {provider, stats} for the job record.
+export async function headSourceMulti(url, providers) {
+  const list = providers && providers.length ? providers : allProviders();
+  const results = await Promise.all(list.map((p) => probeProvider(url, p)));
+  const stats = results.map((r, i) => ({
+    name: providerName(list[i]),
+    type: list[i].type,
+    ok: !!r.ok,
+    status: r.status || 0,
+    latencyMs: r.latencyMs,
+  }));
+  const successes = results
+    .map((r, i) => ({ r, p: list[i] }))
+    .filter((x) => x.r.ok)
+    .sort((a, b) => a.r.latencyMs - b.r.latencyMs);
+  if (!successes.length) {
+    const detail = results.map((r, i) => providerName(list[i]) + ":" + (r.status || r.error || "error")).join(", ");
+    throw sourceError("all providers failed for source (" + detail + ")", results[0] ? results[0].status : 0);
+  }
+  const { r, p } = successes[0];
+  return {
+    finalUrl: r.finalUrl,
+    size: r.size,
+    type: r.type,
+    filename: r.filename,
+    supportsRange: r.supportsRange,
+    provider: serializeProvider(p),
+    providerObject: p,
+    stats,
+  };
+}
+
+export async function fetchRangeVia(url, start, end, provider) {
+  const p = provider || { type: "direct" };
+  if (p.type !== "relay") return fetchRange(url, start, end);
+  const relay = p.relay || getRelays().find((x) => x.name === p.name);
+  if (!relay) throw sourceError("relay not configured: " + p.name, 0);
+  const r = await relayRequest(url, relay, `${start}-${end}`);
+  if (r.status === 200) {
+    return { buf: r.bytes.slice(start, end + 1), ranged: false, total: r.bytes.length };
+  }
+  if (r.status !== 206) throw sourceError("range fetch responded " + r.status, r.status);
+  const cr = r.headers.get("content-range") || "";
+  const totalM = /\/(\d+)$/.exec(cr);
+  return { buf: r.bytes, ranged: true, total: totalM ? Number(totalM[1]) : null };
+}
+
+export async function streamSliceVia(url, skip, length, provider) {
+  const p = provider || { type: "direct" };
+  if (p.type !== "relay") return streamSlice(url, skip, length);
+  const relay = p.relay || getRelays().find((x) => x.name === p.name);
+  if (!relay) throw sourceError("relay not configured: " + p.name, 0);
+  // A relay can seek directly: ask it for exactly the slice we need.
+  const r = await relayRequest(url, relay, `${skip}-${skip + length - 1}`);
+  if (r.status === 206) {
+    const buf = r.bytes.slice(0, length);
+    return { buf, eof: r.bytes.length < length };
+  }
+  if (r.status === 200) {
+    const buf = r.bytes.slice(skip, skip + length);
+    return { buf, eof: skip + buf.length >= r.bytes.length };
+  }
+  throw sourceError("source responded " + r.status, r.status);
 }
 
 export async function getAccessToken(env, user) {
@@ -306,7 +562,7 @@ export function freshJob(fields) {
 }
 
 export async function createJob(env, store, user, url) {
-  const info = await headSource(url);
+  const info = await headSourceMulti(url);
   const token = await getAccessToken(env, user);
   const about = await aboutGet(token);
   const quota = about.storageQuota || {};
@@ -334,6 +590,8 @@ export async function createJob(env, store, user, url) {
     size: info.size,
     type: info.type,
     supportsRange: info.supportsRange ? 1 : 0,
+    provider: info.provider || { type: "direct" },
+    providerStats: info.stats || [],
     sessionUri,
     createdAt: Date.now(),
   });
@@ -366,6 +624,57 @@ async function finalize(store, job, fileMeta) {
 export async function pumpOnce(env, store, user, job) {
   if (job.status === "done" || job.status === "error") return job;
   const token = await getAccessToken(env, user);
+  // Mid-job provider failover: if the job's provider starts refusing the
+  // source (403/429/network), re-probe the OTHER providers once, switch the
+  // job to a working one (persisted), and retry the fetch. Ranges make this
+  // safe — committed bytes are never re-fetched for upload. Max 2 switches
+  // per pumpOnce call so a flapping source cannot loop forever.
+  let switches = 0;
+  const MAX_SWITCHES = 2;
+  const reprobeAndSwitch = async () => {
+    const cur = serializeProvider(resolveProvider(job.provider));
+    const others = allProviders().filter((p) => {
+      const s = serializeProvider(p);
+      return s.type !== cur.type || s.name !== cur.name;
+    });
+    if (!others.length) return false;
+    const results = await Promise.all(others.map((p) => probeProvider(job.url, p)));
+    job.providerStats = results.map((r, i) => ({
+      name: providerName(others[i]),
+      type: others[i].type,
+      ok: !!r.ok,
+      status: r.status || 0,
+      latencyMs: r.latencyMs,
+    }));
+    const best = results
+      .map((r, i) => ({ r, p: others[i] }))
+      .filter((x) => x.r.ok)
+      .sort((a, b) => a.r.latencyMs - b.r.latencyMs)[0];
+    if (!best) return false;
+    job.provider = serializeProvider(best.p);
+    job.supportsRange = best.r.supportsRange ? 1 : 0;
+    await store.putJob(job);
+    return true;
+  };
+  const viaProvider = async (fn) => {
+    for (;;) {
+      try {
+        return await fn(resolveProvider(job.provider));
+      } catch (e) {
+        if (!isSwitchableError(e) || switches >= MAX_SWITCHES) throw e;
+        if (!(await reprobeAndSwitch())) throw e;
+        switches++;
+      }
+    }
+  };
+  const getPart = async (cursor, end) => {
+    const r = await viaProvider((p) =>
+      job.supportsRange
+        ? fetchRangeVia(job.url, cursor, end, p)
+        : streamSliceVia(job.url, cursor, end - cursor + 1, p)
+    );
+    return r.buf;
+  };
   try {
     let q = await querySession(job.sessionUri, job.size);
     if (q.expired) {
@@ -385,7 +694,7 @@ export async function pumpOnce(env, store, user, job) {
     if (committed < job.hashedTo) {
       job.hashedTo = committed;
       job.md5State = new MD5().serialize();
-      const rebuilt = await hashPrefix(job, committed);
+      const rebuilt = await hashPrefix(job, committed, getPart);
       job.md5State = rebuilt;
       job.hashedTo = committed;
     }
@@ -394,9 +703,7 @@ export async function pumpOnce(env, store, user, job) {
       let cursor = job.hashedTo;
       while (cursor < committed) {
         const end = Math.min(cursor + CHUNK, committed) - 1;
-        const part = job.supportsRange
-          ? (await fetchRange(job.url, cursor, end)).buf
-          : (await streamSlice(job.url, cursor, end - cursor + 1)).buf;
+        const part = await getPart(cursor, end);
         if (!part.length) break;
         st.update(part);
         cursor += part.length;
@@ -419,13 +726,13 @@ export async function pumpOnce(env, store, user, job) {
     let eof = false;
     let knownTotal = job.size;
     if (job.supportsRange) {
-      const r = await fetchRange(job.url, start, start + want - 1);
+      const r = await viaProvider((p) => fetchRangeVia(job.url, start, start + want - 1, p));
       buf = r.buf;
       if (r.total !== null) knownTotal = r.total;
       if (job.size === null && r.total === null && buf.length < want) eof = true;
       if (job.size === null && r.total !== null && start + buf.length >= r.total) eof = true;
     } else {
-      const s = await streamSlice(job.url, start, want);
+      const s = await viaProvider((p) => streamSliceVia(job.url, start, want, p));
       buf = s.buf;
       eof = s.eof;
       if (job.size !== null && start + buf.length >= job.size) eof = true;
@@ -468,14 +775,12 @@ export async function pumpOnce(env, store, user, job) {
   }
 }
 
-async function hashPrefix(job, upto) {
+async function hashPrefix(job, upto, getPart) {
   const st = new MD5();
   let cursor = 0;
   while (cursor < upto) {
     const end = Math.min(cursor + CHUNK, upto) - 1;
-    const part = job.supportsRange
-      ? (await fetchRange(job.url, cursor, end)).buf
-      : (await streamSlice(job.url, cursor, end - cursor + 1)).buf;
+    const part = await getPart(cursor, end);
     if (!part.length) break;
     st.update(part);
     cursor += part.length;
