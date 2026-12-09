@@ -22,6 +22,7 @@ Each user connects **their own** Google Drive with OAuth. The extension only req
 - `extension/` — the Chrome extension (Manifest V3, Persian RTL UI).
 - `worker/` — the Cloudflare Worker backend (`worker.js`, `wrangler.toml`, `schema.sql` for D1).
 - `engine/` — the transfer engine shared by the worker and the tests: resumable-upload state machine, serializable MD5, quota pre-checks.
+- `server/` — the plain Node.js backend (no dependencies, JSON-file storage) that runs the public beta; see `server/README.md` for self-hosting.
 - `relay/` — relay implementations (Cloudflare Worker, Google Apps Script) the engine can use as alternate fetch providers when a source blocks the main server.
 - `test/` — a Node test-suite that runs the real engine against a mock source server and a mock Drive, including a chaos case where a chunk response is destroyed mid-transfer. Run it with `node test/test.mjs`.
 
@@ -54,6 +55,17 @@ npx wrangler deploy
 ```
 
 Your backend is now live at `https://drivefetch.<your-subdomain>.workers.dev`. It never sleeps and the free plan (100k requests/day) is plenty for personal use.
+
+### 2b. Backend on your own server (Node)
+
+If you have a VPS or any always-on machine, run the plain Node backend instead — it is the same code that powers the public backend, with 32 MB chunks and no per-invocation limits:
+
+```
+cd server
+GOOGLE_CLIENT_ID=... GOOGLE_CLIENT_SECRET=... PORT=8080 node server.mjs
+```
+
+See `server/README.md` for the full setup (OAuth redirect URI, optional relay providers, storage notes). Then point the extension at `https://<your-server>/` in its options page.
 
 ### 3. Extension
 
