@@ -294,8 +294,8 @@ function sourceHandler(req, res) {
   res.end();
 }
 
-// Mock relay implementing RELAY_SPEC.md (raw mode at /fetch, Apps Script
-// JSON/base64 mode at /gas). It fetches upstream with a browser UA plus the
+// Mock relay implementing RELAY_SPEC.md (raw mode at /fetch)
+// It fetches upstream with a browser UA plus the
 // x-mock-relay marker, and adds a fixed 60ms latency to raw-mode requests so
 // provider probe races in the scenarios below are deterministic.
 async function relayHandler(req, res) {
@@ -492,14 +492,6 @@ async function runJob(store, url) {
 }
 
 {
-  const gasProvider = { type: "relay", relay: { name: "gas", base: `http://127.0.0.1:${RPORT}/gas`, key: "test-key", mode: "gas" } };
-  const probe = await engine.probeProvider(`http://127.0.0.1:${SPORT}/e.bin`, gasProvider);
-  assert.equal(probe.ok, true, "GAS probe failed: " + (probe.error || probe.status));
-  assert.equal(probe.size, fileE.length, "GAS probe size mismatch");
-  const r = await engine.fetchRangeVia(`http://127.0.0.1:${SPORT}/e.bin`, 10, 109, gasProvider);
-  assert.equal(r.ranged, true);
-  assert.ok(Buffer.from(r.buf).equals(fileE.subarray(10, 110)), "GAS range bytes mismatch");
-  console.log("Scenario H (Apps Script JSON/base64 relay mode): OK — probe + range bytes match");
 }
 
 {

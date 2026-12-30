@@ -1,7 +1,12 @@
-const DEFAULT_BACKEND = "https://8080-df4dc9c6-ef41-49ed-8dcb-b9645d208f31.daytonaproxy01.eu";
-const backendInput = document.getElementById("backendUrl");
-const apiKeyInput = document.getElementById("apiKey");
+import { BACKEND_URL } from "./config.js";
+
 const statusEl = document.getElementById("status");
+const connectBox = document.getElementById("connectBox");
+const connectedBox = document.getElementById("connectedBox");
+const connectedText = document.getElementById("connectedText");
+const connectBtn = document.getElementById("connectBtn");
+const disconnectBtn = document.getElementById("disconnectBtn");
+let polling = false;
 
 function showStatus(text, ok) {
   statusEl.hidden = false;
@@ -9,59 +14,89 @@ function showStatus(text, ok) {
   statusEl.className = "status " + (ok ? "ok" : "err");
 }
 
-function cleanBackend(value) {
-  return value.trim().replace(/\/+$/, "");
+function formatBytes(bytes) {
+  if (bytes === null || bytes === undefined) return "نامشخص";
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " کیلوبایت";
+  if (bytes < 1024 * 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + " مگابایت";
+  return (bytes / (1024 * 1024 * 1024)).toFixed(2) + " گیگابایت";
 }
 
-async function ensurePermission(backendUrl) {
-  try {
-    const origin = new URL(backendUrl).origin + "/*";
-    const has = await chrome.permissions.contains({ origins: [origin] });
-    if (!has) {
-      await chrome.permissions.request({ origins: [origin] });
-    }
-  } catch { }
-}
-
-document.getElementById("connectBtn").addEventListener("click", async () => {
-  const backendUrl = cleanBackend(backendInput.value);
-  if (!/^https:\/\//i.test(backendUrl)) {
-    showStatus("اول آدرس بک‌اند را وارد کنید (باید با https شروع شود).", false);
-    return;
-  }
-  await ensurePermission(backendUrl);
-  await chrome.storage.local.set({ backendUrl });
-  await chrome.tabs.create({ url: backendUrl + "/auth/start" });
-  showStatus("صفحه اتصال گوگل باز شد. بعد از ورود، کلید شخصی را کپی کنید و این‌جا بچسبانید.", true);
-});
-
-document.getElementById("saveBtn").addEventListener("click", async () => {
-  const backendUrl = cleanBackend(backendInput.value);
-  const apiKey = apiKeyInput.value.trim();
-  if (!/^https:\/\//i.test(backendUrl)) {
-    showStatus("آدرس بک‌اند معتبر نیست.", false);
-    return;
-  }
+async function refresh() {
+  const { apiKey } = await chrome.storage.local.get(["apiKey"]);
   if (!apiKey) {
-    showStatus("کلید شخصی را وارد کنید.", false);
+    connectBox.hidden = false;
+    connectedBox.hidden = true;
     return;
   }
-  await ensurePermission(backendUrl);
-  await chrome.storage.local.set({ backendUrl, apiKey });
   try {
-    const res = await fetch(backendUrl + "/me", {
-      headers: { Authorization: "Bearer " + apiKey },
-    });
+    const res = await fetch(BACKEND_URL + "/me", { headers: { Authorization: "Bearer " + apiKey } });
+    if (res.status === 401) {
+      await chrome.storage.local.remove(["apiKey", "backendUrl"]);
+      connectBox.hidden = false;
+      connectedBox.hidden = true;
+      showStatus("اتصال قبلی دیگر معتبر نیست؛ دوباره درایو را وصل کنید.", false);
+      return;
+    }
     if (!res.ok) throw new Error("me " + res.status);
     const data = await res.json();
-    showStatus(`متصل شد ✓ درایو: ${data.email}`, true);
+    connectBox.hidden = true;
+    connectedBox.hidden = false;
+    const free = data.quota && data.quota.free !== null ? " — فضای خالی: " + formatBytes(data.quota.free) : "";
+    connectedText.textContent = "درایو وصل است ✓ " + data.email + free;
   } catch {
-    showStatus("تنظیمات ذخیره شد ولی اتصال به بک‌اند برقرار نشد. آدرس و کلید را بررسی کنید.", false);
+    connectBox.hidden = true;
+    connectedBox.hidden = false;
+    connectedText.textContent = "درایو وصل است؛ سرور فعلاً جواب نمی‌دهد، کمی بعد دوباره امتحان کنید.";
   }
+}
+
+async function pollPair(pairId) {
+  polling = true;
+  const deadline = Date.now() + 10 * 60 * 1000;
+  while (polling && Date.now() < deadline) {
+    try {
+      const res = await fetch(BACKEND_URL + "/auth/pair/" + pairId);
+      if (res.ok) {
+        const data = await res.json();
+        if (data.status === "ready" && data.apiKey) {
+          await chrome.storage.local.set({ apiKey: data.apiKey });
+          await chrome.storage.local.remove(["backendUrl"]);
+          polling = false;
+          connectBtn.disabled = false;
+          showStatus("درایو وصل شد ✓ حالا روی هر لینک دانلودی کلیک راست کنید.", true);
+          await refresh();
+          return;
+        }
+        if (data.status === "expired") break;
+      }
+    } catch { }
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  polling = false;
+  connectBtn.disabled = false;
+  showStatus("اتصال کامل نشد؛ اگر صفحه‌ی گوگل را بستید، دوباره روی اتصال بزنید.", false);
+}
+
+connectBtn.addEventListener("click", async () => {
+  const pairId = [...crypto.getRandomValues(new Uint8Array(24))].map((b) => b.toString(16).padStart(2, "0")).join("");
+  connectBtn.disabled = true;
+  showStatus("صفحه‌ی ورود گوگل باز شد؛ بعد از اجازه دادن برگردید همین‌جا، اتصال خودش کامل می‌شود.", true);
+  await chrome.tabs.create({ url: BACKEND_URL + "/auth/start?pair=" + pairId });
+  pollPair(pairId);
 });
 
-(async () => {
-  const data = await chrome.storage.local.get(["backendUrl", "apiKey"]);
-  backendInput.value = data.backendUrl || DEFAULT_BACKEND;
-  if (data.apiKey) apiKeyInput.value = data.apiKey;
-})();
+disconnectBtn.addEventListener("click", async () => {
+  const { apiKey } = await chrome.storage.local.get(["apiKey"]);
+  disconnectBtn.disabled = true;
+  try {
+    if (apiKey) {
+      await fetch(BACKEND_URL + "/me", { method: "DELETE", headers: { Authorization: "Bearer " + apiKey } });
+    }
+  } catch { }
+  await chrome.storage.local.remove(["apiKey", "backendUrl", "dfStatus", "dfAction"]);
+  disconnectBtn.disabled = false;
+  showStatus("اتصال قطع شد و دسترسی سرور به درایو لغو شد.", true);
+  await refresh();
+});
+
+refresh();

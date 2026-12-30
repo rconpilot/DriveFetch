@@ -1,86 +1,59 @@
 # DriveFetch — Save any file straight to Google Drive
 
-DriveFetch saves downloadable files from any website **directly into your own Google Drive, without the file ever passing through your computer or your internet connection**. A small backend fetches the file on the server side and uploads it to your Drive in chunks. Perfect for files you are afraid might disappear, files that are too big for your connection, or connections too unstable to finish a download.
+DriveFetch saves downloadable files from any website **directly into your own Google Drive, without the file ever passing through your computer or your internet connection**. A public download server fetches the file on the server side and uploads it to your Drive in chunks. Perfect for files that might disappear, files too big for your connection, or connections too unstable to finish a download.
+
+**The server is public and free for everyone.** You do not need your own backend, an API key, or any configuration: install the extension, connect your Google Drive once, and start saving.
+
+## Install & connect (the only setup)
+
+1. Download `DriveFetch-extension-v2.0.0.zip` from the [latest release](https://github.com/rconpilot/DriveFetch/releases/latest) and unzip it.
+2. Open `chrome://extensions`, enable **Developer mode**, choose **Load unpacked**, and select the unzipped `extension/` folder.
+3. Open the extension settings and click **Connect Google Drive**. Sign in with Google and allow access — the connection completes by itself, nothing to copy or paste.
+
+That is all. The extension already points at the public DriveFetch server.
+
+## Use
+
+- Right-click any download link (or image/video/audio) and choose **“Save to Google Drive (no download)”**, or
+- paste a file URL into the extension popup and click **Save to Drive**.
+
+The popup shows your free Drive space and live transfer progress. A transfer is only marked done when the size and MD5 checksum in your Drive match what the server streamed.
 
 ## How it works
 
-1. You click **“Save to Google Drive (no download)”** on any download link (right-click menu), or paste a URL into the extension popup.
-2. The extension sends only the URL — a few bytes — to your backend.
-3. The backend — a Node server, preconfigured in the public beta since v1.1.0 — checks the file size and your free Drive space **before** downloading anything.
-4. It downloads the file in chunks (32 MB on the public backend) and forwards each chunk into a Google Drive **resumable upload session**.
-5. After every chunk, and after any failure, the backend asks Google itself how many bytes it has committed and resumes exactly from there — never from its own guess.
-6. While streaming, the backend computes an MD5 of the bytes; at the end it compares it with the `md5Checksum` Google reports for the finished file. A transfer is only marked done when size and checksum match.
+1. The extension sends only the URL — a few bytes — to the public server.
+2. The server checks the file size and your free Drive space **before** downloading anything.
+3. It downloads the file in 32 MB chunks (directly, or through a Cloudflare relay when a source blocks the server's IP — providers are probed in parallel, fastest wins, with mid-job failover) and forwards each chunk into a Google Drive **resumable upload session**.
+4. After every chunk, and after any failure, the server asks Google itself how many bytes it has committed and resumes exactly from there.
+5. While streaming, the server computes an MD5 of the bytes and compares it with the `md5Checksum` Google reports for the finished file.
 
-If a source blocks the main server — a 403, a 429, or a TLS reset from a datacenter IP — the engine probes its other providers in parallel (a Cloudflare Worker relay, see `relay/`) and picks the fastest one that works, switching providers mid-job if the chosen one starts failing. Already-committed bytes are never re-uploaded.
+Each user connects **their own** Google Drive with OAuth. The only scope requested is `drive.file`: DriveFetch can only see and manage files it created itself. Users are fully isolated — nobody can see or touch another user's jobs or files. Disconnecting in the settings revokes the server's access and deletes your data from the server.
 
-Because chunks are acknowledged one by one and job state (session URI, committed offset, resumable MD5 state) is stored in a database, a crashed worker, a dropped connection, or a closed browser never corrupts or loses a transfer. A free Cron Trigger keeps pumping active jobs every minute even when your browser is closed.
-
-Each user connects **their own** Google Drive with OAuth. The extension only requests the `drive.file` scope: it can only see and manage files it created itself.
+Public-server fair-use limits: up to 3 simultaneous transfers per user, 50 transfers per day, files up to 10 GB (and never more than your free Drive space). Private/internal URLs are refused.
 
 ## Repository layout
 
-- `extension/` — the Chrome extension (Manifest V3, Persian RTL UI).
-- `worker/` — the Cloudflare Worker backend (`worker.js`, `wrangler.toml`, `schema.sql` for D1).
-- `engine/` — the transfer engine shared by the worker and the tests: resumable-upload state machine, serializable MD5, quota pre-checks.
-- `server/` — the plain Node.js backend (no dependencies, JSON-file storage) that runs the public beta; see `server/README.md` for self-hosting.
-- `relay/` — relay implementations (Cloudflare Worker, Google Apps Script) the engine can use as alternate fetch providers when a source blocks the main server.
-- `test/` — a Node test-suite that runs the real engine against a mock source server and a mock Drive, including a chaos case where a chunk response is destroyed mid-transfer. Run it with `node test/test.mjs`.
+- `extension/` — the Chrome extension (Manifest V3, Persian RTL UI). Settings = connect/disconnect Drive only.
+- `server/` — the Node.js backend that runs the public server (no dependencies, Node 18+).
+- `engine/` — the transfer engine shared by the server and the tests: resumable-upload state machine, serializable MD5, quota pre-checks, provider probing/failover.
+- `relay/` — the Cloudflare Worker relay the engine can use as an alternate fetch provider when a source blocks the main server.
+- `worker/` — an alternative Cloudflare Worker backend (self-hosting).
+- `test/` — a Node test suite that runs the real engine against a mock source and a mock Drive, including a chaos case where a chunk response is destroyed mid-transfer. Run it with `node test/test.mjs`.
 
-## Setup
+## Self-hosting (optional)
 
-### 1. Google OAuth client
-
-1. In [Google Cloud Console](https://console.cloud.google.com/), create a project and enable the **Google Drive API**.
-2. Create an **OAuth client ID** of type *Web application*.
-3. Add the authorized redirect URI: `https://<your-worker-domain>/auth/callback`.
-4. Note the client ID and client secret.
-
-### 2. Backend on Cloudflare (free)
-
-Since v1.1.0 the extension ships with a public backend already configured, so most users can skip this section. To run your own backend instead:
-
-```bash
-cd worker
-npx wrangler login
-npx wrangler d1 create drivefetch
-```
-
-Put the returned `database_id` into `wrangler.toml`, then:
-
-```bash
-npx wrangler d1 execute drivefetch --remote --file schema.sql
-npx wrangler secret put GOOGLE_CLIENT_ID
-npx wrangler secret put GOOGLE_CLIENT_SECRET
-npx wrangler deploy
-```
-
-Your backend is now live at `https://drivefetch.<your-subdomain>.workers.dev`. It never sleeps and the free plan (100k requests/day) is plenty for personal use.
-
-### 2b. Backend on your own server (Node)
-
-If you have a VPS or any always-on machine, run the plain Node backend instead — it is the same code that powers the public backend, with 32 MB chunks and no per-invocation limits:
-
-```
-cd server
-GOOGLE_CLIENT_ID=... GOOGLE_CLIENT_SECRET=... PORT=8080 node server.mjs
-```
-
-See `server/README.md` for the full setup (OAuth redirect URI, optional relay providers, storage notes). Then point the extension at `https://<your-server>/` in its options page.
-
-### 3. Extension
-
-1. Open `chrome://extensions`, enable **Developer mode**, choose **Load unpacked**, select the `extension/` folder.
-2. Open the extension options: enter your backend URL and click **Connect Google Drive**.
-3. Sign in with Google; the page shows you a personal API key. Paste it into the options page and save.
-
-Done. Right-click any download link — or paste a URL into the popup — and the file lands in your Drive.
+You do not need this to use DriveFetch — the public server is the default. If you want your own backend anyway, see [`server/README.md`](server/README.md). Note the shipped extension is preconfigured for the public server; a self-hosted setup means changing `extension/config.js` to your server URL.
 
 ## Honest limits
 
-- Files behind a login, a paywall, or one-time signed URLs may fail: the backend does not have your browser cookies.
-- Some sites block datacenter IPs or hotlinking; those downloads fail with the server’s error shown in the popup.
-- With the public backend, files move in 32 MB chunks; on a self-hosted Workers backend each invocation moves one 8 MB chunk, so very large files simply take more pump cycles (the cron keeps them going automatically).
-- Your real ceiling is your Drive storage: the backend refuses to start a transfer that does not fit, and tells you by how much.
+- Files behind a login, a paywall, or one-time signed URLs may fail: the server does not have your browser cookies.
+- Some sites block datacenter IPs or hotlinking; those downloads fail with the server's error shown in the popup.
+- Your real ceiling is your Drive storage: the server refuses to start a transfer that does not fit, and tells you by how much.
+- The public server is a free community service on a small machine; if it is busy, transfers queue behind the fair-use limits above.
+
+## Privacy
+
+See [PRIVACY.md](PRIVACY.md). Short version: `drive.file` scope only, files pass through the server in chunks and are not kept, no ads or analytics, disconnect deletes your server-side data.
 
 ## License
 

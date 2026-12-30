@@ -1,3 +1,4 @@
+import { BACKEND_URL } from "./config.js";
 const MENU_ID = "drivefetch-save";
 
 chrome.runtime.onInstalled.addListener(() => {
@@ -9,11 +10,8 @@ chrome.runtime.onInstalled.addListener(() => {
 });
 
 async function getSettings() {
-  const data = await chrome.storage.local.get(["backendUrl", "apiKey"]);
-  return {
-    backendUrl: (data.backendUrl || "").replace(/\/+$/, ""),
-    apiKey: data.apiKey || "",
-  };
+  const data = await chrome.storage.local.get(["apiKey"]);
+  return { backendUrl: BACKEND_URL, apiKey: data.apiKey || "" };
 }
 
 async function flashBadge(text, color) {
@@ -30,8 +28,8 @@ async function recordAction(text, ok) {
 
 async function saveToDrive(targetUrl) {
   const { backendUrl, apiKey } = await getSettings();
-  if (!backendUrl || !apiKey) {
-    await recordAction("تنظیمات کامل نیست؛ اول از صفحه تنظیمات به بک‌اند وصل شوید.", false);
+  if (!apiKey) {
+    await recordAction("هنوز درایو وصل نیست؛ اول از صفحه تنظیمات گوگل درایو را وصل کنید.", false);
     await chrome.tabs.create({ url: chrome.runtime.getURL("options.html") });
     return;
   }

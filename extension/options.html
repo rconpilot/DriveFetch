@@ -8,27 +8,22 @@
 </head>
 <body>
 <main class="card">
-  <h1>تنظیمات DriveFetch</h1>
-  <p class="lead">DriveFetch فایل را با اینترنت سرور می‌گیرد و مستقیم در گوگل درایو شما می‌گذارد؛ اینترنت و فضای کامپیوتر شما درگیر نمی‌شود.</p>
+  <h1>DriveFetch</h1>
+  <p class="lead">فایل را سرور عمومی DriveFetch می‌گیرد و مستقیم در گوگل درایو خودتان می‌گذارد؛ اینترنت و فضای کامپیوتر شما درگیر نمی‌شود. تنها کاری که لازم است، وصل کردن درایو است.</p>
 
-  <ol class="steps">
-    <li>آدرس بک‌اند از قبل با سرور عمومی DriveFetch پر شده است؛ فقط اگر بک‌اند شخصی دارید عوضش کنید.</li>
-    <li>روی «اتصال گوگل درایو» بزنید و با حساب گوگل خود وارد شوید.</li>
-    <li>کلید شخصی‌ای که صفحه به شما می‌دهد را کپی کنید و این‌جا بچسبانید.</li>
-  </ol>
+  <div id="connectedBox" hidden>
+    <div class="status ok" id="connectedText"></div>
+    <button id="disconnectBtn" class="danger" type="button">قطع اتصال درایو</button>
+  </div>
 
-  <label for="backendUrl">آدرس بک‌اند</label>
-  <input id="backendUrl" type="url" dir="ltr" placeholder="https://8080-df4dc9c6-ef41-49ed-8dcb-b9645d208f31.daytonaproxy01.eu">
+  <div id="connectBox">
+    <button id="connectBtn" class="primary" type="button">اتصال گوگل درایو</button>
+    <p class="note">با زدن این دکمه صفحه‌ی ورود گوگل باز می‌شود؛ بعد از اجازه دادن، اتصال خودش کامل می‌شود و لازم نیست چیزی را کپی کنید.</p>
+  </div>
 
-  <button id="connectBtn" class="primary" type="button">اتصال گوگل درایو</button>
-
-  <label for="apiKey">کلید شخصی</label>
-  <input id="apiKey" type="text" dir="ltr" placeholder="کلیدی که بعد از اتصال درایو می‌گیرید" autocomplete="off">
-
-  <button id="saveBtn" class="primary" type="button">ذخیره تنظیمات</button>
   <div id="status" class="status" hidden></div>
 
-  <p class="note">مجوزی که هنگام اتصال می‌دهید فقط <b>drive.file</b> است: DriveFetch فقط به فایل‌هایی دسترسی دارد که خودش در درایو شما ساخته است.</p>
+  <p class="note">مجوزی که هنگام اتصال می‌دهید فقط <b>drive.file</b> است: DriveFetch فقط به فایل‌هایی دسترسی دارد که خودش در درایو شما ساخته است. هر وقت خواستید با دکمه‌ی قطع اتصال، دسترسی سرور کاملاً لغو و اطلاعاتتان از سرور پاک می‌شود.</p>
 </main>
 <script type="module" src="options.js"></script>
 </body>

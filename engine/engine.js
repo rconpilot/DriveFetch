@@ -113,10 +113,6 @@ export function filenameFrom(url, headers) {
   return "download";
 }
 
-// Source fetches used to go out with no User-Agent at all (Node's undici
-// default), which many hosts / Cloudflare treat as a bot and answer 403.
-// Send real browser headers, and never let a failed HEAD kill the job:
-// plenty of hosts 403/405 HEAD while GET with Range works fine.
 export function sourceHeaders(url, extra = {}) {
   let referer = undefined;
   try { const u = new URL(url); referer = u.origin + "/"; } catch { }
@@ -129,17 +125,38 @@ export function sourceHeaders(url, extra = {}) {
   };
 }
 
+export async function guardedFetch(url, options = {}) {
+  const guard = globalThis.__DRIVEFETCH_URL_GUARD__;
+  let current = url;
+  for (let hop = 0; hop <= 5; hop++) {
+    if (guard) {
+      const err = await guard(current);
+      if (err) throw sourceError(err, 400);
+    }
+    const res = await fetch(current, { ...options, redirect: "manual" });
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get("location");
+      if (!loc) return res;
+      if (res.body) { try { await res.body.cancel(); } catch { } }
+      current = new URL(loc, current).toString();
+      continue;
+    }
+    try { Object.defineProperty(res, "url", { value: current }); } catch { }
+    return res;
+  }
+  throw sourceError("too many redirects", 502);
+}
+
 export async function headSource(url) {
   let res = null;
   let method = "HEAD";
   try {
-    res = await fetch(url, { method: "HEAD", headers: sourceHeaders(url), redirect: "follow" });
+    res = await guardedFetch(url, { method: "HEAD", headers: sourceHeaders(url) });
     if (!res.ok) throw new Error("head responded " + res.status);
   } catch (e) {
-    // HEAD failed (403/405/501/network) — fall back to a 1-byte GET range
-    // probe instead of aborting the job; only fail if that fails too.
+
     method = "GET";
-    res = await fetch(url, { method: "GET", headers: sourceHeaders(url, { Range: "bytes=0-0" }), redirect: "follow" });
+    res = await guardedFetch(url, { method: "GET", headers: sourceHeaders(url, { Range: "bytes=0-0" }) });
     if (!res.ok && res.status !== 206) throw new Error("source responded " + res.status);
   }
   const finalUrl = res.url || url;
@@ -166,7 +183,7 @@ export async function headSource(url) {
 }
 
 export async function fetchRange(url, start, end) {
-  const res = await fetch(url, { headers: sourceHeaders(url, { Range: `bytes=${start}-${end}` }), redirect: "follow" });
+  const res = await guardedFetch(url, { headers: sourceHeaders(url, { Range: `bytes=${start}-${end}` }) });
   if (res.status === 200) {
     const buf = new Uint8Array(await res.arrayBuffer());
     return { buf: buf.slice(start, end + 1), ranged: false, total: buf.length };
@@ -179,7 +196,7 @@ export async function fetchRange(url, start, end) {
 }
 
 export async function streamSlice(url, skip, length) {
-  const res = await fetch(url, { headers: sourceHeaders(url), redirect: "follow" });
+  const res = await guardedFetch(url, { headers: sourceHeaders(url) });
   if (!res.ok) throw sourceError("source responded " + res.status, res.status);
   const reader = res.body.getReader();
   const out = new Uint8Array(length);
@@ -206,12 +223,6 @@ export async function streamSlice(url, skip, length) {
   return { buf: out.slice(0, filled), eof };
 }
 
-// ---------- Multi-provider source fetching (direct + relays) ----------
-// Protocol: relay/RELAY_SPEC.md. Relay config comes from
-// globalThis.__DRIVEFETCH_RELAYS__ (array, or JSON string) — the Node server
-// sets it from the DRIVEFETCH_RELAYS_JSON env var. Read dynamically on every
-// call so hosts/tests can (re)configure without re-importing the engine.
-
 export function getRelays() {
   let raw = globalThis.__DRIVEFETCH_RELAYS__;
   if (!raw) return [];
@@ -231,9 +242,6 @@ export function serializeProvider(p) {
   return { type: "relay", name: p.relay ? p.relay.name : p.name };
 }
 
-// Resolve a job's stored provider ({type:"direct"} | {type:"relay", name})
-// back to a live provider object. A relay whose config has vanished falls
-// back to direct; the pump's failover re-probe will pick a working provider.
 export function resolveProvider(saved) {
   if (!saved || saved.type !== "relay") return { type: "direct" };
   const relay = getRelays().find((r) => r.name === saved.name);
@@ -250,9 +258,6 @@ function sourceError(message, status) {
   return e;
 }
 
-// Failures that justify trying another provider mid-job: the source (or the
-// relay itself) refused us, or the network path broke. Other errors (bad
-// URL, Drive-side failures) are not provider problems.
 export function isSwitchableError(e) {
   if (!e) return false;
   if (e.sourceStatus === 403 || e.sourceStatus === 429 || e.sourceStatus === 0) return true;
@@ -270,52 +275,22 @@ function headerGetter(map) {
   };
 }
 
-function base64ToBytes(b64) {
-  if (typeof Buffer !== "undefined") return new Uint8Array(Buffer.from(b64, "base64"));
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
-// One request through a relay. Returns {status, headers, finalUrl, bytes}
-// where status/headers describe the SOURCE response (see RELAY_SPEC.md).
 async function relayRequest(url, relay, rangeStr) {
   const params = new URLSearchParams();
   params.set("u", url);
   if (rangeStr) params.set("range", rangeStr);
-  let endpoint;
-  const fetchOpts = { redirect: "follow" };
-  if (relay.mode === "gas") {
-    params.set("format", "json");
-    if (relay.key) params.set("k", relay.key); // Apps Script cannot read headers
-    endpoint = relay.base + (relay.base.includes("?") ? "&" : "?") + params.toString();
-  } else {
-    const base = String(relay.base).replace(/\/+$/, "");
-    endpoint = (base.endsWith("/fetch") ? base : base + "/fetch") + "?" + params.toString();
-    fetchOpts.headers = { "X-Relay-Key": relay.key || "" };
-  }
+  const base = String(relay.base).replace(/\/+$/, "");
+  const endpoint = (base.endsWith("/fetch") ? base : base + "/fetch") + "?" + params.toString();
+  const fetchOpts = { redirect: "follow", headers: { "X-Relay-Key": relay.key || "" } };
   let res;
   try {
     res = await fetch(endpoint, fetchOpts);
   } catch (e) {
     throw sourceError("relay " + relay.name + " network error: " + String((e && e.message) || e), 0);
   }
-  if (relay.mode === "gas") {
-    if (!res.ok) throw sourceError("relay responded " + res.status, res.status);
-    const data = await res.json();
-    if (data && data.error && !data.bodyBase64) throw sourceError("relay error: " + data.error, Number(data.status) || 0);
-    const bytes = base64ToBytes(data.bodyBase64 || "");
-    const map = { "content-length": String(data.contentLength != null ? data.contentLength : bytes.length) };
-    if (data.contentRange) map["content-range"] = data.contentRange;
-    if (data.contentType) map["content-type"] = data.contentType;
-    if (data.acceptRanges) map["accept-ranges"] = data.acceptRanges;
-    if (data.contentDisposition) map["content-disposition"] = data.contentDisposition;
-    return { status: Number(data.status) || 0, headers: headerGetter(map), finalUrl: data.finalUrl || url, bytes };
-  }
   const srcStatus = res.headers.get("x-source-status");
   if (srcStatus === null) {
-    // Relay-level failure (auth, bad request, crash): no source verdict.
+    
     throw sourceError("relay responded " + res.status, res.status);
   }
   const bytes = new Uint8Array(await res.arrayBuffer());
@@ -344,7 +319,7 @@ export async function probeProvider(url, provider) {
       headers = r.headers;
       finalUrl = r.finalUrl;
     } else {
-      const res = await fetch(url, { method: "GET", headers: sourceHeaders(url, { Range: "bytes=0-0" }), redirect: "follow" });
+      const res = await guardedFetch(url, { method: "GET", headers: sourceHeaders(url, { Range: "bytes=0-0" }) });
       status = res.status;
       headers = res.headers;
       finalUrl = res.url || url;
@@ -366,11 +341,10 @@ export async function probeProvider(url, provider) {
     let filename = filenameFrom(finalUrl, headers);
     let type = headers.get("content-type") || "application/octet-stream";
     if (p.type === "direct" && !headers.get("content-disposition")) {
-      // Enrich from HEAD when the host allows it: some hosts only put the
-      // real filename / length on HEAD or full responses. Failure is fine
-      // (anti-bot hosts 403 HEAD — the GET probe already succeeded).
+
+      
       try {
-        const h = await fetch(url, { method: "HEAD", headers: sourceHeaders(url), redirect: "follow" });
+        const h = await guardedFetch(url, { method: "HEAD", headers: sourceHeaders(url) });
         if (h.ok) {
           filename = filenameFrom(h.url || finalUrl, h.headers);
           type = h.headers.get("content-type") || type;
@@ -396,8 +370,6 @@ export async function probeProvider(url, provider) {
   }
 }
 
-// Probe every provider in parallel; pick the fastest success. Returns the
-// headSource-shaped info plus {provider, stats} for the job record.
 export async function headSourceMulti(url, providers) {
   const list = providers && providers.length ? providers : allProviders();
   const results = await Promise.all(list.map((p) => probeProvider(url, p)));
@@ -449,7 +421,7 @@ export async function streamSliceVia(url, skip, length, provider) {
   if (p.type !== "relay") return streamSlice(url, skip, length);
   const relay = p.relay || getRelays().find((x) => x.name === p.name);
   if (!relay) throw sourceError("relay not configured: " + p.name, 0);
-  // A relay can seek directly: ask it for exactly the slice we need.
+  
   const r = await relayRequest(url, relay, `${skip}-${skip + length - 1}`);
   if (r.status === 206) {
     const buf = r.bytes.slice(0, length);
@@ -581,6 +553,13 @@ export async function createJob(env, store, user, url) {
     err.details = { size: info.size, max: Number(about.maxUploadSize) };
     throw err;
   }
+  const maxBytes = Number(globalThis.__DRIVEFETCH_MAX_BYTES__ || 0);
+  if (info.size !== null && maxBytes && info.size > maxBytes) {
+    const err = new Error("file exceeds the public server size limit");
+    err.code = "TOO_BIG";
+    err.details = { size: info.size, max: maxBytes };
+    throw err;
+  }
   const sessionUri = await createSession(token, info.filename, info.type, info.size);
   const job = freshJob({
     id: crypto.randomUUID(),
@@ -623,12 +602,17 @@ async function finalize(store, job, fileMeta) {
 
 export async function pumpOnce(env, store, user, job) {
   if (job.status === "done" || job.status === "error") return job;
+  const maxBytes = Number(globalThis.__DRIVEFETCH_MAX_BYTES__ || 0);
+  if (maxBytes && job.offset > maxBytes) {
+    job.status = "error";
+    job.lastError = "file exceeds the public server size limit";
+    await store.putJob(job);
+    return job;
+  }
   const token = await getAccessToken(env, user);
-  // Mid-job provider failover: if the job's provider starts refusing the
-  // source (403/429/network), re-probe the OTHER providers once, switch the
-  // job to a working one (persisted), and retry the fetch. Ranges make this
-  // safe — committed bytes are never re-fetched for upload. Max 2 switches
-  // per pumpOnce call so a flapping source cannot loop forever.
+
+  
+
   let switches = 0;
   const MAX_SWITCHES = 2;
   const reprobeAndSwitch = async () => {

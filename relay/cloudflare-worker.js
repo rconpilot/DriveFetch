@@ -1,13 +1,3 @@
-// DriveFetch relay — Cloudflare Worker implementation (raw mode).
-// Spec: RELAY_SPEC.md in this folder.
-//
-// Deploy: paste this whole file into the Cloudflare dashboard Worker editor
-// (or deploy with wrangler), then set the secret:
-//   wrangler secret put RELAY_KEY
-// (Dashboard: Worker → Settings → Variables → Add → Encrypt.)
-// Then configure the engine with:
-//   { name: "cf", base: "https://<worker>.<you>.workers.dev", key: "<same key>", mode: "raw" }
-
 const BROWSER_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
@@ -27,6 +17,52 @@ function sourceHeaders(target, extra) {
   );
 }
 
+function isPrivateHost(hostname) {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (host === "localhost" || host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".lan")) return true;
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (v4) {
+    const a = Number(v4[1]), b = Number(v4[2]);
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && (b === 168 || b === 0)) return true;
+    if (a === 198 && (b === 18 || b === 51)) return true;
+    if (a === 203 && b === 0) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  if (host.includes(":")) {
+    if (host === "::1" || host === "::") return true;
+    if (/^fe[89ab]/.test(host) || host.startsWith("fc") || host.startsWith("fd") || host.startsWith("ff")) return true;
+    if (host.startsWith("::ffff:")) return isPrivateHost(host.slice(7));
+  }
+  return false;
+}
+
+async function guardedFetch(target, extra) {
+  let current = target;
+  for (let hop = 0; hop <= 5; hop++) {
+    const u = new URL(current);
+    if (u.protocol !== "http:" && u.protocol !== "https:") throw new Error("bad protocol");
+    if (isPrivateHost(u.hostname)) throw new Error("private host blocked");
+    const res = await fetch(current, {
+      method: "GET",
+      headers: sourceHeaders(current, extra),
+      redirect: "manual",
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get("location");
+      if (!loc) return res;
+      current = new URL(loc, current).toString();
+      continue;
+    }
+    return res;
+  }
+  throw new Error("too many redirects");
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -35,8 +71,6 @@ export default {
     }
     const expectedKey = env.RELAY_KEY || "";
     if (!expectedKey || request.headers.get("X-Relay-Key") !== expectedKey) {
-      // No X-Source-Status on relay-level failures — that is how the
-      // engine distinguishes "relay broke" from "source said 403".
       return new Response("unauthorized", { status: 401 });
     }
     const target = url.searchParams.get("u") || "";
@@ -49,11 +83,7 @@ export default {
 
     let res;
     try {
-      res = await fetch(target, {
-        method: "GET",
-        headers: sourceHeaders(target, extra),
-        redirect: "follow",
-      });
+      res = await guardedFetch(target, extra);
     } catch (e) {
       return new Response(String((e && e.message) || e), {
         status: 502,
@@ -61,8 +91,6 @@ export default {
       });
     }
 
-    // Buffer the body so X-Content-Length is exact even when the source
-    // used chunked encoding. DriveFetch chunks are <= 32 MB.
     const body = await res.arrayBuffer();
     const headers = {
       "X-Source-Status": String(res.status),

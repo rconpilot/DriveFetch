@@ -1,7 +1,7 @@
 # DriveFetch Relay Protocol — v1
 
 A **relay** is a small HTTP endpoint deployed on someone else's network
-(Cloudflare Workers, Google Apps Script, Deno, …) that fetches a source URL
+(Cloudflare Workers, Deno, …) that fetches a source URL
 *from that network's IP range* on behalf of the DriveFetch engine. The engine
 uses relays as alternate "providers": when a source host blocks the main
 server's datacenter IP (403/429/TLS reset), the same bytes often come through
@@ -16,16 +16,13 @@ providers mid-job if the chosen one starts failing (see
 
 ```js
 globalThis.__DRIVEFETCH_RELAYS__ = [
-  { name: "cf",  base: "https://drivefetch-relay.<you>.workers.dev", key: "<secret>", mode: "raw" },
-  { name: "gas", base: "https://script.google.com/macros/s/<id>/exec", key: "<secret>", mode: "gas" },
+  { name: "cf", base: "https://drivefetch-relay.<you>.workers.dev", key: "<secret>", mode: "raw" },
 ];
 ```
 
 On the Node server this is set from the `DRIVEFETCH_RELAYS_JSON` environment
-variable (same JSON array). `mode` selects the response dialect:
-
-- `"raw"` — Cloudflare/Deno-style relays (this spec's main protocol).
-- `"gas"` — Google Apps Script relays (JSON/base64 dialect, see below).
+variable (same JSON array). The only dialect is `"raw"` (Cloudflare/Deno-style
+relays, this spec's protocol).
 
 ## Raw mode (`mode: "raw"`)
 
@@ -73,35 +70,6 @@ A relay-level failure (bad key, bad params, relay crash) is any response
 **without** `X-Source-Status`; the engine treats those as relay errors and
 fails over to another provider.
 
-## Apps Script mode (`mode: "gas"`)
-
-Google Apps Script web apps cannot read request headers and cannot return
-binary bodies, so the dialect differs in exactly three ways:
-
-1. **Auth:** the key travels as a query parameter `k=<key>` instead of the
-   `X-Relay-Key` header.
-2. **URL shape:** parameters are appended directly to the Web App `/exec` URL
-   (there is no `/fetch` path): `GET <base>?u=…&range=…&format=json&k=…`.
-3. **Response:** a JSON envelope (ContentService, `application/json`):
-
-```json
-{
-  "status": 206,
-  "contentRange": "bytes 0-0/1048576",
-  "contentLength": 1,
-  "contentType": "application/octet-stream",
-  "finalUrl": "https://example.com/file.bin",
-  "acceptRanges": "bytes",
-  "contentDisposition": "",
-  "bodyBase64": "AA=="
-}
-```
-
-Known Apps Script limits: `UrlFetchApp` does not expose the final URL after
-redirects, so `finalUrl` echoes the requested URL; UrlFetch response size is
-capped (~50 MB) and there are daily URL-fetch quotas — a GAS relay is a
-last-resort provider for modest files, not a bulk engine.
-
 ## Provider selection & failover (engine side)
 
 - A **provider** is `{type:"direct"}` or `{type:"relay", relay}`.
@@ -124,16 +92,13 @@ last-resort provider for modest files, not a bulk engine.
 - A relay fetches **arbitrary URLs** for whoever holds its key. Keep keys
   secret, use a different key per relay, and rotate on leak. The engine sends
   the key only to the relay itself, never to the source.
-- Relays should refuse non-`http(s)` targets. (The main server additionally
-  SSRF-guards job URLs before any provider is probed.)
+- Relays should refuse non-`http(s)` targets and private/internal hosts,
+  including after redirects. (The main server additionally SSRF-guards job
+  URLs before any provider is probed.)
 - The Cloudflare implementation reads its key from the `RELAY_KEY` secret
-  binding; the Apps Script implementation from Script Properties
-  (`RELAY_KEY`), falling back to a placeholder constant you must replace.
+  binding.
 
 ## Implementations in this folder
 
 - `cloudflare-worker.js` — paste into the Cloudflare dashboard editor (or
   deploy with wrangler); set the `RELAY_KEY` secret.
-- `apps-script.gs` — paste into a Google Apps Script project; set the
-  `RELAY_KEY` script property (or replace the placeholder); deploy as a Web
-  App (execute as Me, access: Anyone) and use its `/exec` URL as `base`.

@@ -1,3 +1,4 @@
+import { BACKEND_URL } from "./config.js";
 const quotaBar = document.getElementById("quotaBar");
 const quotaText = document.getElementById("quotaText");
 const quotaFill = document.getElementById("quotaFill");
@@ -10,7 +11,7 @@ const jobsList = document.getElementById("jobsList");
 const emptyJobs = document.getElementById("emptyJobs");
 const refreshBtn = document.getElementById("refreshBtn");
 
-let settings = { backendUrl: "", apiKey: "" };
+let settings = { backendUrl: BACKEND_URL, apiKey: "" };
 let pollTimer = null;
 
 function toFaDigits(v) {
@@ -192,12 +193,9 @@ document.getElementById("openOptionsBtn").addEventListener("click", () => chrome
 document.getElementById("goOptionsBtn").addEventListener("click", () => chrome.runtime.openOptionsPage());
 
 (async () => {
-  const data = await chrome.storage.local.get(["backendUrl", "apiKey"]);
-  settings = {
-    backendUrl: (data.backendUrl || "").replace(/\/+$/, ""),
-    apiKey: data.apiKey || "",
-  };
-  if (!settings.backendUrl || !settings.apiKey) {
+  const data = await chrome.storage.local.get(["apiKey"]);
+  settings = { backendUrl: BACKEND_URL, apiKey: data.apiKey || "" };
+  if (!settings.apiKey) {
     notConnected.hidden = false;
     return;
   }
